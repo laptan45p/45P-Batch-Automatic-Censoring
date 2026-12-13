@@ -234,14 +234,9 @@ def _postprocess(
     class_count = len(labels)
     arr = out[0] if out.ndim == 3 else out
     if arr.shape[0] == 4 + class_count:
-        layout = "cn"
-        num_boxes = arr.shape[1]
-    elif arr.shape[1] == 4 + class_count:
-        layout = "nc"
-        num_boxes = arr.shape[0]
-    else:
+        arr = arr.T
+    elif arr.shape[1] != 4 + class_count:
         raise RuntimeError(f"想定外の出力形状: {tuple(out.shape)}")
-
     floor = min(SCORE_FLOOR, score_threshold)
     scale_x = (width + x_pad) / model_size
     scale_y = (height + y_pad) / model_size
@@ -249,17 +244,13 @@ def _postprocess(
     scores: list[float] = []
     class_ids: list[int] = []
 
-    for i in range(num_boxes):
-        if layout == "cn":
-            cx, cy, bw, bh = (float(arr[k, i]) for k in range(4))
-            cls = arr[4:, i]
-        else:
-            cx, cy, bw, bh = (float(arr[i, k]) for k in range(4))
-            cls = arr[i, 4:]
-        class_id = int(np.argmax(cls))
-        best = float(cls[class_id])
-        if best < floor:
-            continue
+    # Discard background predictions in NumPy before decoding boxes for each tile.
+    classes = arr[:, 4:].argmax(axis=1)
+    confidence = arr[np.arange(len(arr)), 4 + classes]
+    for i in np.flatnonzero(confidence >= floor):
+        cx, cy, bw, bh = map(float, arr[i, :4])
+        class_id = int(classes[i])
+        best = float(confidence[i])
         x = (cx - bw / 2) * scale_x
         y = (cy - bh / 2) * scale_y
         w = bw * scale_x
@@ -348,6 +339,33 @@ def draw_debug(im: Image.Image, box: Box, label: str, score: float) -> None:
     draw.text((x + 4, ty + 2), text, fill=(110, 231, 197), font=font)
 
 
+def scan_regions(width, height, grid):
+    yield (0, 0, width, height)
+    if grid == 1:
+        return
+    # Neighboring tiles overlap by about 20% of a tile.
+    def spans(length):
+        size = max(1, min(length, round(length / (1 + .8 * (grid - 1)))))
+        for i in range(grid):
+            start = round(i * (length - size) / (grid - 1))
+            yield start, start + size
+    seen = {(0, 0, width, height)}
+    for top, bottom in spans(height):
+        for left, right in spans(width):
+            region = left, top, right, bottom
+            if region not in seen:
+                seen.add(region)
+                yield region
+
+
+def merge_views(candidates):
+    kept = []
+    for det in sorted(candidates, key=lambda d: d.score, reverse=True):
+        if not any(prev.part == det.part and _iou(prev.box, det.box) > .45 for prev in kept):
+            kept.append(det)
+    return kept
+
+
 def detect_and_censor(
     im: Image.Image,
     mode: str,
@@ -363,19 +381,41 @@ def detect_and_censor(
     contour_method: str = "grabcut",
     sam_type: str = "vit_b",
     sam_device: str = "cpu",
+    grid: int = 1,
+    mirror: bool = False,
+    part_thresholds: dict[str, float] | None = None,
+    review: list[Detection] | None = None,
 ) -> tuple[Image.Image, list[Detection], list[Detection]]:
     spec = MODELS[mode]
     session = get_session(mode)
     size = int(spec["input_size"])
-    if mode == "photo":
-        tensor, x_pad, y_pad = _letterbox(im, size)
-    else:
-        tensor, x_pad, y_pad = _stretch(im, size)
+    if grid not in (1, 2, 3):
+        raise ValueError("分割数が不正です")
     inp_name = session.get_inputs()[0].name
-    out = session.run(None, {inp_name: tensor})[0]
-    detections = _postprocess(
-        out, mode, x_pad, y_pad, im.width, im.height, size, score_threshold
-    )
+    prepare = _letterbox if mode == "photo" else _stretch
+    limits = {part: (part_thresholds or {}).get(part, score_threshold) for part in PART_JA}
+    floor = min(limits.values())
+    if review is not None:
+        floor = min(floor, SCORE_FLOOR)
+    candidates = []
+    for left, top, right, bottom in scan_regions(*im.size, grid):
+        tile = im if (right-left, bottom-top) == im.size else im.crop((left, top, right, bottom))
+        for flipped in ([False, True] if mirror else [False]):
+            tensor, xp, yp = prepare(ImageOps.mirror(tile) if flipped else tile, size)
+            out = session.run(None, {inp_name: tensor})[0]
+            for det in _postprocess(out, mode, xp, yp, tile.width, tile.height, size, floor):
+                box = det.box
+                box.x = left + (tile.width - box.x - box.w if flipped else box.x)
+                box.y += top
+                candidates.append(det)
+    if grid > 1 or mirror:
+        candidates = merge_views(candidates)
+    detections = []
+    for det in candidates:
+        if det.score >= limits[det.part]:
+            detections.append(det)
+        elif review is not None and det.part in parts and det.score >= SCORE_FLOOR:
+            review.append(det)
     if refine:
         refined = []
         for det in detections:
@@ -384,7 +424,7 @@ def detect_and_censor(
             crop = im.crop((x, y, x + cw, y + ch))
             tensor2, xp, yp = (_letterbox(crop, size) if mode == "photo" else _stretch(crop, size))
             candidates = _postprocess(session.run(None, {inp_name: tensor2})[0],
-                                      mode, xp, yp, cw, ch, size, score_threshold)
+                                      mode, xp, yp, cw, ch, size, limits[det.part])
             matches = []
             for candidate in candidates:
                 candidate.box.x += x
@@ -393,7 +433,7 @@ def detect_and_censor(
                 if candidate.raw == det.raw and overlap >= 0.3:
                     matches.append((overlap, candidate))
             refined.append(max(matches, key=lambda t: t[0])[1] if matches else det)
-        detections = refined
+        detections = merge_views(refined) if grid > 1 or mirror else refined
     segmenter = None
     if shape == "contour":
         from contour import ContourSegmenter

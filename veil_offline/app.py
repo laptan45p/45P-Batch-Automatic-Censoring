@@ -10,7 +10,7 @@ import uuid
 from pathlib import Path
 from tempfile import gettempdir
 
-from PIL import Image
+from PIL import Image, ImageDraw
 from fastapi import FastAPI, Request
 from fastapi.responses import FileResponse
 import uvicorn
@@ -35,6 +35,7 @@ from engine import (
     warmup,
 )
 
+SCAN_MODES = {"高速": 1, "高精度": 2, "最高精度": 3}
 MAX_FILES = 200
 OUT_DIR = Path(gettempdir()) / "veil_out"
 OUT_DIR.mkdir(parents=True, exist_ok=True)
@@ -166,10 +167,21 @@ def process(
     sam_type="vit_b",
     sam_device_ja="CPU",
     output_format="PNG",
+    scan_mode="高速",
+    mirror=False,
+    female_limit=0, male_limit=0, breast_limit=0, anus_limit=0, buttocks_limit=0,
     progress=gr.Progress(),
 ):
     if output_format not in ("PNG", "JPEG"):
         raise gr.Error("保存形式はPNGまたはJPEGを選んでください")
+    grid = SCAN_MODES[scan_mode]
+    limits = {part: float(value) for part, value in zip(
+        ("female", "male", "breast", "anus", "buttocks"),
+        (female_limit, male_limit, breast_limit, anus_limit, buttocks_limit)
+    ) if value and float(value) > 0}
+    if any(not .15 <= value <= .70 for value in limits.values()):
+        raise gr.Error("部位別の信頼度は0（共通設定）または0.15〜0.70で指定してください")
+    scan = dict(grid=grid, mirror=bool(mirror) or grid == 3, part_thresholds=limits)
     mode = "photo" if mode_label == "実写" else "illust"
     parts = [JA_TO_PART[p] for p in (parts_ja or []) if p in JA_TO_PART]
     style = "blur" if style_ja == "ぼかし" else "pixel"
@@ -226,6 +238,7 @@ def process(
 
     gallery = []
     records = []
+    reviews = []
     run_dir = OUT_DIR / uuid.uuid4().hex
     run_dir.mkdir(parents=True, exist_ok=True)
     rows = []
@@ -238,9 +251,10 @@ def process(
         progress((i + 0.05) / len(paths), desc=f"{i + 1} / {len(paths)}  {src.name}")
         try:
             original = load_image(src)
+            pending = []
             result, detections, mosaicked = detect_and_censor(
                 original,
-                mode=mode,
+                mode=mode, review=pending, **scan,
                 parts=parts,
                 score_threshold=float(threshold),
                 expand=float(expand),
@@ -260,6 +274,21 @@ def process(
 
         out_path = run_dir / f"{src.stem}_{i}_mosaic.png"
         result.save(out_path, "PNG")
+        if pending:
+            preview = result.copy()
+            preview.thumbnail((800, 800))
+            draw = ImageDraw.Draw(preview)
+            sx, sy = preview.width / result.width, preview.height / result.height
+            labels = []
+            for number, det in enumerate(pending, 1):
+                box = det.box
+                x, y = box.x * sx, box.y * sy
+                draw.rectangle((x, y, x + box.w * sx, y + box.h * sy), outline="#ffb000", width=3)
+                draw.text((x, max(0, y - 14)), str(number), fill="white", stroke_width=2, stroke_fill="black")
+                labels.append(f"{number}. {PART_JA[det.part]} {det.score:.1%}")
+            preview_path = run_dir / f"review_{i}.png"
+            preview.save(preview_path)
+            reviews.append((len(records), str(preview_path), src.name + " ｜ " + "、".join(labels)))
         gallery.append((str(out_path), src.name))
         # Keep PNG working images so repeated manual edits never recompress JPEG.
         export_path = out_path.with_suffix(".jpg") if output_format == "JPEG" else out_path
@@ -312,7 +341,7 @@ def process(
         extra = f"\n保存先: `{dest_root}` （{saved_local} 枚）"
     status = (
         f"**{len(zip_entries)} / {len(paths)} 枚** 完了 · モザイク {mosaic_total} 箇所"
-        f"{truncated}{extra}"
+        f" · 要確認 {len(reviews)} 枚{truncated}{extra}"
     )
     return (
         gr.update(value=slider, visible=True),
@@ -320,13 +349,24 @@ def process(
         str(zip_path),
         "\n".join(lines),
         status,
-        {"records": records, "selected": None, "zip": str(zip_path),
-         "detection_settings": {"mode": mode, "parts": parts,
+        {"records": records, "reviews": reviews, "selected": None, "zip": str(zip_path),
+         "detection_settings": {**scan, "mode": mode, "parts": parts,
              "score_threshold": float(threshold), "expand": float(expand),
              "shape": shape, "contour_margin": int(contour_margin),
              "contour_method": contour_method, "sam_type": str(sam_type),
              "sam_device": "cuda" if sam_device_ja == "GPU（CUDA）" else "cpu"}},
     )
+
+
+def select_review(batch, evt: gr.SelectData):
+    if not evt.selected:
+        return (gr.skip(),) * 4
+    index = evt.index[0] if isinstance(evt.index, (list, tuple)) else evt.index
+    rows = (batch or {}).get("reviews", [])
+    if not isinstance(index, int) or not 0 <= index < len(rows):
+        raise gr.Error("要確認一覧から選び直してください。")
+    editor, state, status, slider = load_manual_image(batch, rows[index][0])
+    return editor, state, status + "  要確認 " + rows[index][2].split(" ｜ ", 1)[-1], slider
 
 
 def select_manual_image(batch, evt: gr.SelectData):
@@ -521,6 +561,14 @@ def build() -> gr.Blocks:
                     ILLUST_CHOICES, value=["女性器", "男性器"], label="モザイク対象"
                 )
                 threshold = gr.Slider(0.15, 0.7, value=0.28, step=0.01, label="信頼度")
+                scan_mode = gr.Radio(list(SCAN_MODES), value="高速", label="検出モード",
+                    info="高速は全体のみ。高精度は全体＋4分割、最高精度は全体＋9分割と左右反転で検出します。")
+                mirror = gr.Checkbox(label="左右反転も検出する（最高精度では常に有効）", value=False)
+                with gr.Accordion("部位別の信頼度", open=False):
+                    gr.Markdown("0は共通の信頼度を使用します。個別に指定する場合は0.15〜0.70。低くすると候補を拾いやすくなります。")
+                    overrides = [gr.Dropdown([0] + [i / 100 for i in range(15, 71)],
+                        value=0, label=label + ("（実写のみ）" if label not in ILLUST_CHOICES else ""))
+                        for label in PHOTO_CHOICES]
                 expand = gr.Slider(1.0, 2.2, value=1.45, step=0.05, label="範囲の拡大")
                 block_size = gr.Slider(8, 48, value=18, step=1, label="モザイク粗さ")
                 with gr.Row():
@@ -559,6 +607,9 @@ def build() -> gr.Blocks:
                     object_fit="contain",
                     elem_id="veil-gallery",
                 )
+                gr.Markdown("### 要確認一覧（自動処理時）\n信頼度12%以上で設定値未満の候補です。黄色い枠は保存されません。画像を選ぶと下の手動修正欄で開きます。修正後も一覧には処理時の画像が残ります。")
+                review_gallery = gr.Gallery(label="要確認・自動処理の対象外", columns=3,
+                                            height=320, object_fit="contain", allow_preview=True, show_download_button=False)
                 table = gr.Markdown("")
                 zip_out = gr.File(label="ZIPで保存")
                 batch_state = gr.State(None)
@@ -599,12 +650,16 @@ def build() -> gr.Blocks:
                 contour_method,
                 sam_type,
                 sam_device,
-                output_format,
+                output_format, scan_mode, mirror, *overrides,
             ],
             outputs=[slider, gallery, zip_out, table, status, batch_state],
             concurrency_id="veil_edit", concurrency_limit=1,
-        ).then(lambda: ("処理結果から修正する画像を選んでください。",None,"処理結果から修正する画像を選んでください。"),
-               outputs=[manual_editor,manual_download,manual_status])
+        ).success(lambda batch: ([(path, caption) for _, path, caption in batch["reviews"]],
+                    "処理結果から修正する画像を選んでください。", None, "処理結果から修正する画像を選んでください。", ""),
+               inputs=[batch_state], outputs=[review_gallery,manual_editor,manual_download,manual_status,manual_mask_data])
+        review_gallery.select(select_review, inputs=[batch_state],
+                       outputs=[manual_editor,batch_state,manual_status,slider],
+                       concurrency_id="veil_edit", concurrency_limit=1)
         gallery.select(select_manual_image,inputs=[batch_state],
                        outputs=[manual_editor,batch_state,manual_status,slider],
                        concurrency_id="veil_edit",concurrency_limit=1)
