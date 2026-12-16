@@ -26,14 +26,25 @@
 ## その他の機能
 
 - PNG／JPEGの保存形式選択（ZIP・指定フォルダ・手動修正の保存に反映）
-- 輪郭に沿うモザイク：簡易方式（GrabCut）／SAMを選択
+- 輪郭に沿うモザイク：簡易方式（GrabCut）／初代SAM／SAM 2.1を選択
 - 輪郭の余白調整、検出済み周辺の拡大再検出
 - Canvasで検出漏れを囲んで再検出し、見つかった対象だけを処理
 - ペン・消しゴム・戻す・範囲クリア・拡大縮小
 - 手動修正結果を比較画像・ZIP・指定した保存先へ反映
 - SAM vit_bの自動ダウンロードと、モデル種類に応じた自動読み込み
 
-## SAMモデルの入手先
+## SAM 2.1で輪郭を抽出する（任意）
+
+v1.2.0のリリースZIPには含まれていません。main のソースから利用できます。
+
+1. `veil_offline/run.bat` を一度実行してヴェールを閉じます。
+2. `veil_offline/install_sam2.bat` で「1 NVIDIA CUDA 12.8」または「2 CPU」を選びます。既存の `.venv` に必要なライブラリを導入します。
+3. 1 Tiny、2 Small、3 Base+、4 Large から選びます。公式モデルを `models` にダウンロードし、SHA-256と読み込みを確認します。別のサイズを追加するときも同じBATを使います。
+4. `run.bat` で起動し、「輪郭」→「SAM 2.1」で導入したサイズと実行環境を選びます。初期値はSmall／CPUです。
+
+モデルの導入時にはネット接続が必要です。処理はローカルで実行します。一括処理の設定は手動の範囲再検出にも引き継がれます。検出済みの枠から輪郭を推定し、結果が不確かな場合は矩形に戻します。処理結果は比較画面で確認してください。
+
+## 初代SAMモデルの入手先
 
 `veil_offline/install_sam.bat` はSAMライブラリと **vit_b** を導入します（Git・ネット接続が必要）。vit_l・vit_hは手動でダウンロードしてください。
 
@@ -43,7 +54,7 @@
 | `vit_l` | [sam_vit_l_0b3195.pth](https://dl.fbaipublicfiles.com/segment_anything/sam_vit_l_0b3195.pth) | 約1.2GB |
 | `vit_h` | [sam_vit_h_4b8939.pth](https://dl.fbaipublicfiles.com/segment_anything/sam_vit_h_4b8939.pth) | 約2.4GB |
 
-ファイル名を変えずに **`veil_offline/models`** に入れ、画面で対応する種類を選びます。パス入力は不要です。対応するのは初代SAMです。
+ファイル名を変えずに **`veil_offline/models`** に入れ、画面で対応する種類を選びます。パス入力は不要です。
 
 詳しい使い方・GPU設定・モデル配置は [オフライン版README](veil_offline/README.md)、変更点と検証範囲は [UPDATE.md](veil_offline/UPDATE.md) を参照してください。
 

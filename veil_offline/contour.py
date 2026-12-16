@@ -23,7 +23,12 @@ class ContourSegmenter:
         self.rgb = np.asarray(image.convert("RGB"))
         self.method = method
         self.predictor = None
-        if method == "sam":
+        self.label = "SAM 2.1" if method == "sam2" else "SAM"
+        if method == "sam2":
+            from veil_sam2 import predictor
+            self.predictor = predictor(model_type, device)
+            self.predictor.set_image(self.rgb.copy())
+        elif method == "sam":
             path = sam_model_path(model_type)
             if not path.is_file():
                 raise ValueError(f"SAMモデルがありません: {path.name}。modelsフォルダに入れてください。vit_bはinstall_sam.batで導入できます。")
@@ -51,12 +56,12 @@ class ContourSegmenter:
                     multimask_output=True)
                 valid = [(float(score), candidate[y:y+h, x:x+w].astype(np.uint8))
                          for candidate, score in zip(masks, scores)
-                         if self._valid(candidate[y:y+h, x:x+w], box, x, y)]
+                         if np.isfinite(score) and self._valid(candidate[y:y+h, x:x+w], box, x, y)]
                 if not valid:
-                    return None, "矩形に切替（SAM輪郭が不確実）"
+                    return None, f"矩形に切替（{self.label}輪郭が不確実）"
                 score, binary = max(valid, key=lambda t: t[0])
                 if score < 0.8:
-                    return None, "矩形に切替（SAM信頼度不足）"
+                    return None, f"矩形に切替（{self.label}信頼度不足）"
             else:
                 # Bound CPU work on large crops; map back before adding pixel margin.
                 scale = min(1.0, 512 / max(w, h))
@@ -89,7 +94,7 @@ class ContourSegmenter:
             if radius:
                 kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2*radius+1,2*radius+1))
                 full = cv2.dilate(full, kernel)
-            return Image.fromarray(full * 255), "輪郭（SAM）" if self.predictor else "輪郭（簡易）"
+            return Image.fromarray(full * 255), f"輪郭（{self.label}）" if self.predictor else "輪郭（簡易）"
         except cv2.error:
             return None, "矩形に切替（輪郭抽出失敗）"
 

@@ -26,6 +26,7 @@ if str(ROOT) not in sys.path:
 
 import gradio as gr
 
+from veil_sam2 import MODELS as SAM2_MODELS, check as check_sam2
 from engine import (
     PART_JA,
     collect_from_folder,
@@ -170,6 +171,7 @@ def process(
     scan_mode="高速",
     mirror=False,
     female_limit=0, male_limit=0, breast_limit=0, anus_limit=0, buttocks_limit=0,
+    sam2_size="Small",
     progress=gr.Progress(),
 ):
     if output_format not in ("PNG", "JPEG"):
@@ -187,6 +189,13 @@ def process(
     style = "blur" if style_ja == "ぼかし" else "pixel"
     shape = {"矩形": "rect", "楕円": "ellipse", "輪郭": "contour"}.get(shape_ja, "ellipse")
     contour_method = "sam" if contour_method_ja == "SAM（追加モデル）" else "grabcut"
+    if contour_method_ja == "SAM 2.1":
+        contour_method, sam_type = "sam2", sam2_size
+        if shape == "contour":
+            try:
+                check_sam2(sam_type, "cuda" if sam_device_ja == "GPU（CUDA）" else "cpu")
+            except (RuntimeError, ValueError) as exc:
+                raise gr.Error(str(exc)) from exc
     if shape == "contour" and contour_method == "sam":
         from contour import sam_model_path
         try:
@@ -578,12 +587,14 @@ def build() -> gr.Blocks:
                 with gr.Accordion("輪郭の設定", open=True):
                     contour_margin = gr.Slider(0, 64, value=6, step=1, label="輪郭の外側の余白（px）")
                     contour_method = gr.Radio(
-                        ["簡易（追加モデル不要）", "SAM（追加モデル）"],
+                        ["簡易（追加モデル不要）", "SAM（追加モデル）", "SAM 2.1"],
                         value="簡易（追加モデル不要）", label="輪郭抽出方法")
                     gr.Markdown("簡易方式は色の差を使います。塗りや重なりによって範囲がずれるため、比較画像で確認してください。輪郭が不確実な場合は矩形に切り替わります。")
                     sam_type = gr.Dropdown(["vit_b", "vit_l", "vit_h"], value="vit_b", label="SAMモデルの種類")
                     gr.Markdown("SAMモデルは `models` フォルダから自動で読み込みます。`vit_b` は `install_sam.bat` で導入できます。`vit_l`・`vit_h` は対応する公式モデルを同じフォルダに入れてください。")
-                    sam_device = gr.Radio(["CPU", "GPU（CUDA）"], value="CPU", label="SAMの実行環境")
+                    sam2_size = gr.Dropdown(list(SAM2_MODELS), value="Small", label="SAM 2.1モデルの種類")
+                    gr.Markdown("SAM 2.1 は `install_sam2.bat` で導入したサイズを選択してください。")
+                    sam_device = gr.Radio(["CPU", "GPU（CUDA）"], value="CPU", label="SAM / SAM 2.1 の実行環境")
                 show_boxes = gr.Checkbox(label="検出枠を重ねる", value=False)
                 run = gr.Button("モザイクを実行", variant="primary")
             with gr.Column(scale=8, min_width=360):
@@ -650,7 +661,7 @@ def build() -> gr.Blocks:
                 contour_method,
                 sam_type,
                 sam_device,
-                output_format, scan_mode, mirror, *overrides,
+                output_format, scan_mode, mirror, *overrides, sam2_size,
             ],
             outputs=[slider, gallery, zip_out, table, status, batch_state],
             concurrency_id="veil_edit", concurrency_limit=1,
