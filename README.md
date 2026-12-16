@@ -35,7 +35,7 @@
 
 ## SAM 2.1で輪郭を抽出する（任意）
 
-v1.2.0のリリースZIPには含まれていません。main のソースから利用できます。
+v1.3.0以降の配布ZIPに導入用BATが含まれています。
 
 1. `veil_offline/run.bat` を一度実行してヴェールを閉じます。
 2. `veil_offline/install_sam2.bat` で「1 NVIDIA CUDA 12.8」または「2 CPU」を選びます。既存の `.venv` に必要なライブラリを導入します。
